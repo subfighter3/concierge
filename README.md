@@ -8,7 +8,7 @@ account, conversations included.
 ```
 
 - **Limits at a glance**: the 5-hour and the weekly window of each account, with the time they start again. Green, yellow
-  from 60%, red from 85%. In a pane under 90 columns only the percentages stay.
+  from 60%, red from 85%. Where the row doesn't fit, only the percentages stay.
 - **One click to switch.** The open sessions follow in about 30 seconds, all together.
 - **Long sessions first.** After a switch the next message re-reads the whole chat, on the limits of the new account. When
   a session is over 150,000 tokens, the click opens a menu: save the long sessions and then switch, or switch now.
