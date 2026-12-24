@@ -52,7 +52,7 @@ In `~/.tmux.conf`:
 
 The save command is typed only in sessions that are waiting for you with nothing at the prompt. Those in the background are
 opened in a hidden window for that time. The account changes when they have finished, or not at all if one is still working
-after 15 minutes.
+after 15 minutes. If a session is saved but still long, concierge tells you: go on in a new chat there.
 
 The row is tmux's pane border, so the config sets `pane-border-status` and `pane-border-format`.
 

@@ -21,7 +21,6 @@ CLAUDE = Path.home() / ".claude"  # the only folder whose login claude-swap chan
 # a tmux started by an app, not by a shell, has a short PATH
 os.environ["PATH"] = f"{os.environ.get('PATH', '')}:{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin"
 LONG = 150_000  # tokens: an empty session can already weigh 80,000 with its tools and skills
-# shortcut: a session just compacted counts as long until its next answer, read the compact boundary if that annoys
 WARN = 85      # % of a limit: late enough to matter, early enough to save the long sessions
 
 
@@ -140,11 +139,13 @@ def watch():
 # ── the sessions ──────────────────────────────────────────────────────────────────────
 
 def context(lines):
-    """The tokens a session sent with its last request, from the end of its transcript."""
+    """The tokens a session sent with its last request, or kept if it was compacted since, from its transcript's end."""
     for line in reversed(lines):
-        if '"usage"' in line:
+        if '"usage"' in line or '"compact_boundary"' in line:
             try:
                 d = json.loads(line)
+                if d.get("subtype") == "compact_boundary":
+                    return d["compactMetadata"]["postTokens"]
                 if d["type"] == "assistant" and not d.get("isSidechain"):
                     u = d["message"]["usage"]
                     return sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
@@ -214,11 +215,14 @@ def say(client, text, seconds=6):
     tmux("display-message", *(("-c", client) if client else ()), "-d", str(seconds * 1000), f" {text.replace('%', '%%')} ")
 
 
-def switch(number, client=""):
+def switch(number, client="", long=()):
     done = cswap("switch", number)
     refresh()
     if done.get("switched"):
-        say(client, "Account changed: the open sessions follow in about 30 seconds")
+        text = "Account changed: the open sessions follow in about 30 seconds"
+        if long:
+            text = f"Account changed. Saved but still long, start a new chat there with /clear: {', '.join(long)}"
+        say(client, text, 20 if long else 6)
     else:
         say(client, f"Not switched: {safe(done.get('error', {}).get('message') or done.get('reason'))}", 15)
 
@@ -272,7 +276,8 @@ def save(number, client=""):
     if busy:
         say(client, f"Not switched: {', '.join(busy)} still working", 30)
     else:
-        switch(number, client)
+        # a command that saves without shortening, or that had nothing to go on with
+        switch(number, client, [s["name"] for s in sessions() if s["pid"] in waiting])
 
 
 # ── checks ────────────────────────────────────────────────────────────────────────────
@@ -291,6 +296,9 @@ def check():
     assert notice([one, two], now)[0] == notice([{**one, "usage": {**one["usage"], "fiveHour": {
         "pct": 91.0, "resetsAt": iso(now + 3600.4)}}}, two], now)[0]  # the API's reset time isn't stable to the second
     turn = {"type": "assistant", "message": {"usage": {"input_tokens": 2, "cache_read_input_tokens": 60_000}}}
+    compacted = {"type": "system", "subtype": "compact_boundary", "compactMetadata": {"postTokens": 9_000}}
+    assert context([json.dumps(turn), json.dumps(compacted), '{"type": "user"}']) == 9_000
+    assert context([json.dumps(compacted), json.dumps(turn)]) == 60_002
     assert context(['cut "usage"', json.dumps(turn), json.dumps({**turn, "isSidechain": True}), "{}"]) == 60_002
     assert empty_prompt("❯ sent before\n\x1b[39m❯\xa0\x1b[2mTry \"fix lint errors\"\x1b[22m") and empty_prompt("❯ ")
     assert not empty_prompt("❯ a draft") and not empty_prompt("$ ls") and not empty_prompt("❯\xa0\x1b[1mdraft")
