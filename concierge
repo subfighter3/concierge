@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 subfighter3
+# SPDX-License-Identifier: GPL-3.0-only
+"""concierge: your Claude accounts, their limits and a one-click switch, in a row at the top of tmux.
+
+tmux.conf calls it:
+    concierge watch                   keep the row up to date, once a minute
+    concierge click NUMBER CLIENT     a click on an account: switch to it, or first ask about the long sessions
+By hand:
+    concierge switch NUMBER           switch without asking
+    concierge --version, --check      (self-checks, then what it sees; changes nothing)
+claude-swap (`cswap`) holds the logins and does the switch: concierge only reads its list and runs it.
+Python 3 standard library only (tested on 3.9).
+"""
+import datetime, json, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+
+__version__ = "0.1.0"  # bump it and push to main: CI checks the script and publishes the release
+
+CLAUDE = Path.home() / ".claude"  # the only folder whose login claude-swap changes
+# a tmux started by an app, not by a shell, has a short PATH
+os.environ["PATH"] = f"{os.environ.get('PATH', '')}:{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+LONG = 150_000  # tokens: an empty session can already weigh 80,000 with its tools and skills
+# shortcut: a session just compacted counts as long until its next answer, read the compact boundary if that annoys
+WARN = 85      # % of a limit: late enough to matter, early enough to save the long sessions
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True).stdout.rstrip("\n")
+
+
+def option(name, default):
+    return tmux("show", "-gqv", name) or default
+
+
+def safe(text):
+    """Text that tmux can show: `#(...)` in a name would run a command, %H would be the time."""
+    return re.sub(r"[#%\x00-\x1f\x7f]", "", str(text))
+
+
+# ── accounts ──────────────────────────────────────────────────────────────────────────
+
+def cswap(*args):
+    """The JSON claude-swap answers, {"error": {"message": ...}} when it can't."""
+    # with these two set it would act on another folder's login
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")}
+    try:
+        r = subprocess.run(["cswap", *args, "--json"], capture_output=True, text=True, timeout=60, env=env,
+                           stdin=subprocess.DEVNULL)
+        return json.loads(r.stdout)
+    except FileNotFoundError:
+        return {"error": {"message": "install claude-swap: uv tool install claude-swap"}}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"error": {"message": "claude-swap doesn't answer: try `cswap list`"}}
+
+
+def name(account):
+    return safe(account.get("alias") or account["email"].split("@")[0])
+
+
+def limits(account, now):
+    """[(percent or None, reset time or None)] of the 5-hour and the weekly window."""
+    usage = account.get("usage") or account.get("lastGoodUsage") or {}
+    found = []
+    for key in ("fiveHour", "sevenDay"):
+        window = usage.get(key) or {}
+        reset = window.get("resetsAt")
+        reset = datetime.datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp() if reset else None
+        # after the reset the figure still describes the window that ended
+        found.append((None if reset and reset < now else window.get("pct"), reset))
+    return found
+
+
+def peak(account, now):
+    return max(pct or 0 for pct, _ in limits(account, now))
+
+
+# ── the row ───────────────────────────────────────────────────────────────────────────
+
+def percent(pct):
+    if pct is None:
+        return "?"
+    colour = "red bold" if pct >= WARN else "yellow" if pct >= 60 else "green"
+    return f"#[fg={colour}]{pct:.0f}%%#[fg=default nobold]"  # %%: tmux reads a single one as a date
+
+
+def row(accounts, now, short):
+    """The accounts side by side. All but the active one are buttons: tmux calls them control|NUMBER."""
+    cells = []
+    for a in accounts:
+        (five, five_reset), (week, week_reset) = limits(a, now)
+        if short:
+            text = f"{percent(five)} {percent(week)}"
+        else:
+            at = lambda reset, form: time.strftime(f" ↻ {form}", time.localtime(reset)) if reset and reset > now else ""
+            text = f"5h {percent(five)}{at(five_reset, '%H:%M')} · week {percent(week)}{at(week_reset, '%a %H:%M')}"
+        if a.get("active"):
+            cells.append(f"#[bg=#{{E:@concierge_accent}} fg=colour255 bold] {name(a)} #[default] {text} ")
+        else:
+            cells.append(f"#[range=control|{a['number']}]#[bg=colour238 fg=colour252] {name(a)} #[default] {text} #[norange]")
+    return " ".join(cells)
+
+
+def notice(accounts, now):
+    """(key, text) of the reminder to switch, None when there is no need: the key changes with every new window."""
+    active = next((a for a in accounts if a.get("active")), None)
+    if not active or peak(active, now) < WARN:
+        return None
+    pct, reset = max(limits(active, now), key=lambda w: w[0] or 0)
+    free = [a for a in accounts if a is not active and peak(a, now) < WARN]
+    advice = f"click {name(free[0])}: it offers to save the long sessions first" if free else "the other accounts are full too"
+    return f"{active['number']}-{round((reset or 0) / 600)}", f"{name(active)} is at {pct:.0f}% of its limit: {advice}"
+
+
+def refresh():
+    data, now = cswap("list"), time.time()
+    accounts = data.get("accounts")
+    if accounts is None:
+        text = f" concierge: {safe(data.get('error', {}).get('message', 'no accounts'))} "
+        tmux("set", "-g", "@concierge_row", text, ";", "set", "-g", "@concierge_short", text)
+        return
+    tmux("set", "-g", "@concierge_row", row(accounts, now, False), ";",
+         "set", "-g", "@concierge_short", row(accounts, now, True))
+    due = notice(accounts, now)
+    if due and option("@concierge_noticed", "") != due[0]:
+        tmux("set", "-g", "@concierge_noticed", due[0])
+        for client in tmux("list-clients", "-F", "#{client_name}").splitlines():
+            say(client, due[1], 15)
+
+
+def watch():
+    """One loop per tmux server: a newer one, from a reloaded config, takes over; the last ends with the server."""
+    me = str(os.getpid())
+    tmux("set", "-g", "@concierge_pid", me)
+    while option("@concierge_pid", "") == me:
+        refresh()
+        time.sleep(60)
+
+
+# ── the sessions ──────────────────────────────────────────────────────────────────────
+
+def context(lines):
+    """The tokens a session sent with its last request, from the end of its transcript."""
+    for line in reversed(lines):
+        if '"usage"' in line:
+            try:
+                d = json.loads(line)
+                if d["type"] == "assistant" and not d.get("isSidechain"):
+                    u = d["message"]["usage"]
+                    return sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+            except (ValueError, KeyError, TypeError):
+                pass  # the first line of the tail is cut
+    return 0
+
+
+def sessions():
+    """The open sessions that a switch makes expensive."""
+    # by terminal: the pane id a session writes in its file can be another tmux server's
+    panes = dict(line.split() for line in tmux("list-panes", "-a", "-F", "#{pane_tty} #{pane_id}").splitlines())
+    found = []
+    for f in (CLAUDE / "sessions").glob("*.json"):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            os.kill(d["pid"], 0)  # the file of a dead process doesn't count
+            transcript = next((CLAUDE / "projects").glob(f"*/{os.path.basename(d['sessionId'])}.jsonl"))
+            with open(transcript, "rb") as t:
+                t.seek(max(0, transcript.stat().st_size - 1_000_000))
+                tokens = context(t.read().decode("utf-8", "replace").splitlines())
+        except (OSError, ValueError, KeyError, StopIteration):
+            continue
+        if tokens >= LONG:
+            tty = subprocess.run(["ps", "-o", "tty=", "-p", str(d["pid"])], capture_output=True, text=True).stdout.strip()
+            found.append({"pid": d["pid"], "name": safe(d.get("name") or d["sessionId"][:8]), "tokens": tokens,
+                          "pane": panes.get(f"/dev/{tty}"), "job": d.get("jobId"), "idle": d.get("status") == "idle"})
+    return sorted(found, key=lambda s: -s["tokens"])
+
+
+def empty_prompt(text):
+    """True when nothing is typed at Claude Code's prompt: `text` is the screen with its colours."""
+    prompts = [line for line in text.splitlines() if re.sub(r"\x1b\[[\d;:]*m", "", line).startswith("❯")]
+    # the suggestion it shows in an empty prompt is dim
+    return bool(prompts) and not re.sub(r"\x1b\[[\d;:]*m", "", re.sub(r"\x1b\[(?:\d+;)*2m.*", "", prompts[-1])).strip("❯\xa0 ")
+
+
+def why_not(session):
+    """Why the save command can't be typed in a session, "" when it can."""
+    if not session["pane"] and not session["job"]:
+        return "not in this tmux"
+    if not session["idle"]:
+        return "working"
+    if session["pane"] and not empty_prompt(screen(session["pane"])):
+        return "text in its prompt"
+    return ""
+
+
+def screen(pane):
+    return tmux("capture-pane", "-p", "-e", "-t", pane)
+
+
+def attach(job):
+    """The pane of a hidden tmux session with a background session in it, None when its prompt isn't free."""
+    pane = tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-x", "120", "-y", "40",
+                shlex.join(["env", "-u", "CLAUDE_CONFIG_DIR", f"PATH={os.environ['PATH']}", "claude", "attach", job]))
+    for _ in range(20):
+        time.sleep(0.5)
+        if empty_prompt(screen(pane)):
+            return pane
+    tmux("kill-pane", "-t", pane)
+
+
+# ── the switch ────────────────────────────────────────────────────────────────────────
+
+def say(client, text, seconds=6):
+    tmux("display-message", *(("-c", client) if client else ()), "-d", str(seconds * 1000), f" {text.replace('%', '%%')} ")
+
+
+def switch(number, client=""):
+    done = cswap("switch", number)
+    refresh()
+    if done.get("switched"):
+        say(client, "Account changed: the open sessions follow in about 30 seconds")
+    else:
+        say(client, f"Not switched: {safe(done.get('error', {}).get('message') or done.get('reason'))}", 15)
+
+
+def click(number, client):
+    accounts, now = cswap("list").get("accounts") or [], time.time()
+    target = next((a for a in accounts if str(a["number"]) == number), None)
+    active = next((a for a in accounts if a.get("active")), None)
+    heavy = sessions()
+    if not target or not heavy:
+        return switch(number, client)
+    again = lambda verb: "run-shell -b " + shlex.quote(shlex.join([os.path.realpath(__file__), verb, number, client]))
+    items = ["-The next message re-reads the whole chat", "", "", f"-on the limits of {name(target)}:", "", ""]
+    reasons = [why_not(s) for s in heavy]
+    for s, reason in zip(heavy, reasons):
+        items += [f"-  {s['name'][:28]}  {s['tokens'] // 1000}k{f' ({reason})' if reason else ''}", "", ""]
+    items += [""]
+    if active and peak(active, now) >= 100:
+        items += ["-No quota left to save them: better a new session", "", ""]
+    elif not all(reasons):
+        items += [f"Save with {safe(option('@concierge_save', '/compact'))}, then switch", "s", again("save")]
+    items += ["Switch now", "n", again("switch"), "Cancel", "q", ""]
+    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-T", f" Switch to {name(target)} ", "--", *items)
+
+
+def save(number, client=""):
+    """Type the save command in the long sessions, wait for them, then switch."""
+    command = option("@concierge_save", "/compact")
+    waiting, hidden = set(), []
+    for s in sessions():
+        if why_not(s):
+            continue
+        pane = s["pane"] or attach(s["job"])
+        if not pane:
+            continue
+        if not s["pane"]:
+            hidden.append(pane)
+        tmux("send-keys", "-t", pane, "-l", command)
+        time.sleep(0.5)  # typed in one go with the Enter it would be a paste
+        tmux("send-keys", "-t", pane, "Enter")
+        waiting.add(s["pid"])
+    say(client, f"Saving {len(waiting)} long sessions with {safe(command)}, then the account changes")
+    time.sleep(5)
+    until, busy = time.time() + 15 * 60, waiting
+    while busy and time.time() < until:
+        time.sleep(3)
+        # done when it stops, or when it goes on as a new, short session
+        busy = [s["name"] for s in sessions() if s["pid"] in waiting and not s["idle"]]
+    for pane in hidden:
+        tmux("kill-pane", "-t", pane)  # only the view: the session goes on in the background
+    if busy:
+        say(client, f"Not switched: {', '.join(busy)} still working", 30)
+    else:
+        switch(number, client)
+
+
+# ── checks ────────────────────────────────────────────────────────────────────────────
+
+def check():
+    now = 1_800_000_000
+    iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()
+    one = {"number": 1, "email": "one@example.com", "active": True,
+           "usage": {"fiveHour": {"pct": 90.0, "resetsAt": iso(now + 3600)}, "sevenDay": {"pct": 10.0, "resetsAt": iso(now - 1)}}}
+    two = {"number": 2, "email": "two@example.com", "alias": "x#(reboot)", "active": False, "usage": None}
+    assert limits(one, now) == [(90.0, now + 3600), (None, now - 1)] and limits(two, now) == [(None, None)] * 2
+    shown = row([one, two], now, False)
+    assert "range=control|2" in shown and "range=control|1" not in shown and "#(" not in shown and "week ?" in shown
+    assert notice([one, two], now)[1] == "one is at 90% of its limit: click x(reboot): it offers to save the long sessions first"
+    assert notice([two], now) is None and notice([{**one, "usage": None}], now) is None
+    assert notice([one, two], now)[0] == notice([{**one, "usage": {**one["usage"], "fiveHour": {
+        "pct": 91.0, "resetsAt": iso(now + 3600.4)}}}, two], now)[0]  # the API's reset time isn't stable to the second
+    turn = {"type": "assistant", "message": {"usage": {"input_tokens": 2, "cache_read_input_tokens": 60_000}}}
+    assert context(['cut "usage"', json.dumps(turn), json.dumps({**turn, "isSidechain": True}), "{}"]) == 60_002
+    assert empty_prompt("❯ sent before\n\x1b[39m❯\xa0\x1b[2mTry \"fix lint errors\"\x1b[22m") and empty_prompt("❯ ")
+    assert not empty_prompt("❯ a draft") and not empty_prompt("$ ls") and not empty_prompt("❯\xa0\x1b[1mdraft")
+    print("checks ok")
+    data = cswap("list")
+    for a in data.get("accounts", []):
+        print(f"account {a['number']}{' (active)' if a.get('active') else ''}: limits {a.get('usageStatus')}")
+    if "error" in data:
+        print("claude-swap:", data["error"].get("message"))
+    if os.environ.get("TMUX"):
+        print("long sessions open:", [f"{s['name']} {s['tokens'] // 1000}k {why_not(s) or 'can be saved'}" for s in sessions()])
+
+
+def main(argv):
+    commands = {"watch": (watch, 0, 0), "click": (click, 2, 2), "switch": (switch, 1, 2), "save": (save, 1, 2),
+                "--check": (check, 0, 0), "--version": (lambda: print(__version__), 0, 0)}
+    run, least, most = commands.get(argv[0] if argv else "", (None, 0, 0))
+    if not run or not least <= len(argv) - 1 <= most:
+        sys.exit(__doc__)
+    run(*argv[1:])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
