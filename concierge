@@ -367,6 +367,8 @@ def click(number, client):
         items += ["-No quota left to save them: better a new session", "", ""]
     elif not all(reasons):
         items += [f"Save with {safe(setting('save'))}, then switch", "s", again("save", number, client)]
+        if setting("save") != "/compact":
+            items += ["Save, shorten with /compact, then switch", "c", again("shorten", number, client)]
     items += ["Switch now", "n", again("switch", number, client), "Cancel", "q", ""]
     tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-T", f" Switch to {name(target)} ", "--", *items)
 
@@ -389,8 +391,8 @@ def type_in(command, panes):
     return []
 
 
-def save(number, client=""):
-    """Type the save command in the long sessions, wait for them, then switch."""
+def save(number, client="", shorten=False):
+    """Type the save command in the long sessions, wait for them, then switch. With shorten, /compact those still long."""
     command = setting("save")
     panes, hidden = {}, []
     for s in sessions():
@@ -404,7 +406,7 @@ def save(number, client=""):
         panes[s["pid"]] = pane
     say(client, f"Saving {count(len(panes))} with {safe(command)}, then the account changes")
     busy = type_in(command, panes)
-    if not busy and command != "/compact":
+    if shorten and not busy:
         # a command can save without shortening, or have nothing to go on with in a new chat
         left = {s["pid"]: panes[s["pid"]] for s in sessions()
                 if s["pid"] in panes and s["idle"] and empty_prompt(screen(panes[s["pid"]]))}
@@ -458,6 +460,7 @@ def check():
 
 def main(argv):
     commands = {"watch": (watch, 0, 0), "click": (click, 2, 2), "switch": (switch, 1, 2), "save": (save, 1, 2),
+                "shorten": (lambda number, client="": save(number, client, True), 1, 2),
                 "rename": (rename, 1, 2), "theme": (set_theme, 1, 2),
                 "--check": (check, 0, 0), "--version": (lambda: print(__version__), 0, 0)}
     run, least, most = commands.get(argv[0] if argv else "", (None, 0, 0))

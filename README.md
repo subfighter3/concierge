@@ -59,8 +59,10 @@ save = /compact
 
 The save command is typed only in sessions that are waiting for you with nothing at the prompt. Those in the background are
 opened in a hidden window for that time. The account changes when they have finished, or not at all if one is still working
-after 15 minutes. If your save command leaves a session long, concierge types `/compact` there too. If it is long even then,
-concierge tells you: go on in a new chat there.
+after 15 minutes. If a session is saved but still long, concierge tells you: go on in a new chat there.
+
+With a save command of your own the menu has one more entry, which types `/compact` in the sessions still long after it. The
+chat goes on from a summary, so Claude can lose details.
 
 The row is tmux's pane border, so concierge sets `pane-border-status`, `pane-border-format` and the colours of the borders.
 
