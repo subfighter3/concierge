@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths: [concierge]
+  workflow_dispatch:  # by hand: a push that creates main has no changed files, so it doesn't start this
 
 permissions:
   contents: write
