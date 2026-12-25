@@ -85,8 +85,10 @@ def colours():
     chosen = setting("theme")
     if chosen in THEMES:
         return THEMES[chosen]
-    accent, line, tab, texture = (option(f"@ic_{key}", "") for key in ("accent", "line", "tab", "tab_texture"))
-    if all(c.isdigit() for c in (accent, line, tab, texture)):
+    names = [f"@ic_{key}" for key in ("accent", "line", "tab", "tab_texture")]
+    if all(option(key, "").isdigit() for key in names):
+        # the options, not their values: tmux redraws the row as soon as intercom changes them
+        accent, line, tab, texture = (f"#{{{key}}}" for key in names)
         folders = option("@ic_layout", "") == "folders"  # there a tab has a colour of its own, not the accent
         return (accent, tab, 255, texture, line) if folders else (accent, accent, 16, accent, line)
     lobby = CONFIGS / "lobby" / "config.ini"
@@ -132,6 +134,13 @@ def again(*args):
     return "run-shell -b " + shlex.quote(shlex.join([os.path.realpath(__file__), *args]))
 
 
+def menu(client, title, items):
+    """A menu in the middle of the screen, in the colours of the theme."""
+    label, active, on_active, line = (tmux("display-message", "-p", str(c)) for c in colours()[:4])
+    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-S", f"fg=colour{line}",
+         "-H", f"bg=colour{active},fg=colour{on_active},bold", "-T", f"#[fg=colour{label} bold] {title} ", "--", *items)
+
+
 def settings(accounts, client):
     items = []
     for a in accounts:
@@ -144,7 +153,7 @@ def settings(accounts, client):
     for key, theme in zip("adceofvm", ("auto", *THEMES)):
         items += [f"{'●' if theme == now else ' '} {theme}", key, again("theme", theme, client)]
     items += ["", "Cancel", "q", ""]
-    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-T", " Names and theme ", "--", *items)
+    menu(client, "Names and theme", items)
 
 
 # ── accounts ──────────────────────────────────────────────────────────────────────────
@@ -373,7 +382,7 @@ def click(number, client):
         if setting("save") != "/compact":
             items += ["Save, shorten with /compact, then switch", "c", again("shorten", number, client)]
     items += ["Switch now", "n", again("switch", number, client), "Cancel", "q", ""]
-    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-T", f" Switch to {name(target)} ", "--", *items)
+    menu(client, f"Switch to {name(target)}", items)
 
 
 def type_in(command, panes):

@@ -13,9 +13,10 @@ account, conversations included.
 - **One click to switch.** The open sessions follow in about 30 seconds, all together.
 - **Long sessions first.** After a switch the next message re-reads the whole chat, on the limits of the new account. When
   a session is over 150,000 tokens, the click opens a menu: save the long sessions and then switch, or switch now.
-- **Themes**, the same as [intercom](https://github.com/stosumarte/intercom)'s and [lobby](https://github.com/stosumarte/lobby)'s: if you use one of them, its colours come by themselves.
+- **Themes** for the row and its menus, the same as intercom's and lobby's.
 - **A reminder at 85%**, while there is still quota to save them.
-- One Python file, standard library only, and a tmux config. It works beside intercom.
+- One Python file, standard library only, and a tmux config.
+- **On its own or together** with [intercom and lobby](#with-intercom-and-lobby).
 
 [claude-swap](https://github.com/realiti4/claude-swap) holds the logins and does the switch: concierge reads its list and
 runs it, and never sees a login.
@@ -66,6 +67,19 @@ With a save command of your own the menu has one more entry, which types `/compa
 chat goes on from a summary, so Claude can lose details.
 
 The row is tmux's pane border, so concierge sets `pane-border-status`, `pane-border-format` and the colours of the borders.
+
+## With intercom and lobby
+
+Three tools for tmux and Claude Code, made to work on their own or together:
+
+- [lobby](https://github.com/stosumarte/lobby) is the room every new tab opens in: a launcher for your shell, Claude and
+  your projects;
+- [intercom](https://github.com/stosumarte/intercom) is the tab bar and the window menu, for the mouse, the keyboard and
+  the fingers;
+- concierge is the row with the Claude accounts and their limits.
+
+None of them needs the others, and each has its own config file. Together they share the look: with `theme = auto` concierge
+takes intercom's colours and follows them live, or lobby's if you use only that.
 
 ## Good to know
 
