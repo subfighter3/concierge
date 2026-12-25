@@ -479,7 +479,8 @@ def click(number, client):
             items += ["Save, shorten with /compact, then switch", "c", again("shorten", number, client)]
     items += ["Switch now", "n", again("switch", number, client), "Cancel", "q", ""]
     label, active, on_active, line = plain(colours(setting("theme")))[:4]
-    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-S", f"fg=colour{line}",
+    # -M: without it a menu opened by a script ignores the mouse
+    tmux("display-menu", "-M", "-c", client, "-x", "C", "-y", "C", "-S", f"fg=colour{line}",
          "-H", f"bg=colour{active},fg=colour{on_active},bold", "-T", f"#[fg=colour{label} bold] Switch to {name(target)} ",
          "--", *items)
 
