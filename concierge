@@ -46,6 +46,8 @@ THEMES = {
     "violet": (141, 141, 16, 141, 60),
     "mono": (252, 252, 16, 252, 238),
 }
+# the percentages, from green to red: a step every 5 points, the last at WARN
+RAMP = (40, 76, 112, 148, 184, 178, 172, 166, 196)
 
 
 def tmux(*args):
@@ -189,8 +191,9 @@ def peak(account, now):
 def percent(pct):
     if pct is None:
         return "?"
-    colour = "red bold" if pct >= WARN else "yellow" if pct >= 60 else "green"
-    return f"#[fg={colour}]{pct:.0f}%%#[fg=terminal nobold]"  # %%: tmux reads a single one as a date
+    last = len(RAMP) - 1
+    step = max(0, min(last, last + (int(pct) - WARN) // 5))
+    return f"#[fg=colour{RAMP[step]}{' bold' if step == last else ''}]{pct:.0f}%%#[fg=terminal nobold]"  # %%: tmux reads a single one as a date
 
 
 def left(seconds):
@@ -432,6 +435,8 @@ def check():
     assert limits(one, now) == [(90.0, now + 3600), (None, now - 1)] and limits(two, now) == [(None, None)] * 2
     shown = row([one, two], now, False, THEMES["dusk"])
     assert "range=control|2" in shown and "#(" not in shown and "week#[fg=terminal] ?" in shown and "1h 0m" in shown
+    assert [percent(p).split("]")[0] for p in (0, 49, 50, 84.9, 85, 120)] == [
+        "#[fg=colour40", "#[fg=colour40", "#[fg=colour76", "#[fg=colour166", "#[fg=colour196 bold", "#[fg=colour196 bold"]
     assert [left(s) for s in (59, 3_599, 5_460, 86_399, 86_400, 424_800)] == ["0m", "59m", "1h 31m", "23h 59m", "1d 0h", "4d 22h"]
     assert with_theme(DEFAULT_CONFIG, "ocean") == DEFAULT_CONFIG.replace("theme = auto", "theme = ocean")
     assert with_theme("[concierge]\nsave = /x", "mono") == "[concierge]\ntheme = mono\nsave = /x"

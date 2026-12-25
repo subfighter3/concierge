@@ -7,8 +7,9 @@ account, conversations included.
 ── work  5h 27% ↻ 1h 31m · week 10% ↻ 4d 22h   home  5h 0% · week 2% ↻ 1d 0h ──────────
 ```
 
-- **Limits at a glance**: the 5-hour and the weekly window of each account, with the time left until they start again. Green, yellow
-  from 60%, red from 85%. Where the row doesn't fit, only the percentages stay.
+- **Limits at a glance**: the 5-hour and the weekly window of each account, with the time left until they start again. The
+  percentages go from green to red little by little: the first step is at 50%, full red at 85%. Where the row
+  doesn't fit, only the percentages stay.
 - **One click to switch.** The open sessions follow in about 30 seconds, all together.
 - **Long sessions first.** After a switch the next message re-reads the whole chat, on the limits of the new account. When
   a session is over 150,000 tokens, the click opens a menu: save the long sessions and then switch, or switch now.
