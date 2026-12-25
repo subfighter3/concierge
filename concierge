@@ -5,14 +5,16 @@
 
 tmux.conf calls it:
     concierge watch                   keep the row up to date, once a minute
-    concierge click NUMBER CLIENT     a click on an account: switch to it, or first ask about the long sessions
+    concierge click NUMBER CLIENT     a click on an account: switch to it, or first ask about the long sessions;
+                                      on the active one, the menu with the names and the themes
 By hand:
     concierge switch NUMBER           switch without asking
+    concierge theme NAME              auto, or one of the themes below
     concierge --version, --check      (self-checks, then what it sees; changes nothing)
 claude-swap (`cswap`) holds the logins and does the switch: concierge only reads its list and runs it.
 Python 3 standard library only (tested on 3.9).
 """
-import datetime, json, os, re, shlex, subprocess, sys, time
+import configparser, datetime, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 
 __version__ = "0.1.0"  # bump it and push to main: CI checks the script and publishes the release
@@ -22,6 +24,28 @@ CLAUDE = Path.home() / ".claude"  # the only folder whose login claude-swap chan
 os.environ["PATH"] = f"{os.environ.get('PATH', '')}:{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin"
 LONG = 150_000  # tokens: an empty session can already weigh 80,000 with its tools and skills
 WARN = 85      # % of a limit: late enough to matter, early enough to save the long sessions
+
+CONFIGS = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CONFIG = CONFIGS / "concierge" / "config.ini"
+DEFAULT_CONFIG = """\
+# concierge: your settings. A change shows within a minute.
+[concierge]
+# colours: auto (those of intercom or lobby if you use them, otherwise dusk),
+# dusk, claude, ember, ocean, forest, violet, mono. A click on the active account changes it too.
+theme = auto
+# what "save, then switch" types in a long session
+save = /compact
+"""
+# xterm-256 colours, the same as in intercom and lobby: labels, active account and the text on it, line, other panes' line
+THEMES = {
+    "dusk": (135, 55, 255, 92, 60),
+    "claude": (173, 173, 16, 173, 239),
+    "ember": (214, 214, 16, 214, 94),
+    "ocean": (75, 75, 16, 75, 24),
+    "forest": (150, 150, 16, 150, 236),
+    "violet": (141, 141, 16, 141, 60),
+    "mono": (252, 252, 16, 252, 238),
+}
 
 
 def tmux(*args):
@@ -37,16 +61,102 @@ def safe(text):
     return re.sub(r"[#%\x00-\x1f\x7f]", "", str(text))
 
 
+# ── settings ──────────────────────────────────────────────────────────────────────────
+
+def ini(path, section, default=""):
+    """A section of a config file as a dict, with the defaults where the file is missing or broken."""
+    p = configparser.ConfigParser(interpolation=None)
+    p.read_string(default)
+    try:
+        p.read(path, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError):
+        pass
+    return dict(p[section]) if p.has_section(section) else {}
+
+
+def setting(key):
+    return ini(CONFIG, "concierge", DEFAULT_CONFIG)[key].strip()
+
+
+def colours():
+    """The chosen theme; with auto, intercom's colours, then lobby's, then dusk."""
+    chosen = setting("theme")
+    if chosen in THEMES:
+        return THEMES[chosen]
+    accent, line, tab, texture = (option(f"@ic_{key}", "") for key in ("accent", "line", "tab", "tab_texture"))
+    if all(c.isdigit() for c in (accent, line, tab, texture)):
+        folders = option("@ic_layout", "") == "folders"  # there a tab has a colour of its own, not the accent
+        return (accent, tab, 255, texture, line) if folders else (accent, accent, 16, accent, line)
+    lobby = CONFIGS / "lobby" / "config.ini"
+    if lobby.exists():
+        has = ini(lobby, "lobby")
+        theme, accent = THEMES.get(has.get("theme"), THEMES["claude"]), has.get("accent", "").strip()
+        return (accent, accent, 16, accent, theme[4]) if accent.isdigit() else theme
+    return THEMES["dusk"]
+
+
+def with_theme(text, chosen):
+    """The config text with another theme; comments and everything else stay."""
+    new, found = re.subn(r"(?m)^theme[ \t]*[=:].*$", f"theme = {chosen}", text)
+    if not found:
+        new, found = re.subn(r"(?m)^\[concierge\].*$", f"[concierge]\ntheme = {chosen}", text)
+    return new if found else f"{text}\n[concierge]\ntheme = {chosen}\n"
+
+
+def set_theme(chosen, client=""):
+    if chosen != "auto" and chosen not in THEMES:
+        sys.exit(f"themes: auto, {', '.join(THEMES)}")
+    text = CONFIG.read_text(encoding="utf-8") if CONFIG.exists() else DEFAULT_CONFIG
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(with_theme(text, chosen), encoding="utf-8")
+    refresh()
+
+
+def rename(number, client=""):
+    """Give an account the name typed in the menu's prompt; an empty one goes back to the email's."""
+    new = re.sub(r"\s+", "-", option("@concierge_name", "").strip())
+    tmux("set", "-gu", "@concierge_name")
+    try:
+        r = claude_swap("alias", number, new or "--unset")
+        if r.returncode:
+            say(client, f"Not renamed: {safe(' '.join((r.stderr or r.stdout).split())[-120:])}", 15)
+    except (OSError, subprocess.TimeoutExpired):
+        say(client, "Not renamed: claude-swap doesn't answer", 15)
+    refresh()
+
+
+def again(*args):
+    """The tmux command that runs this script."""
+    return "run-shell -b " + shlex.quote(shlex.join([os.path.realpath(__file__), *args]))
+
+
+def settings(accounts, client):
+    items = []
+    for a in accounts:
+        # through an option: typed text must not reach a shell. %%% is that text, escaped for tmux
+        done = f'set -g @concierge_name "%%%" ; {again("rename", str(a["number"]), client)}'
+        prompt = shlex.join(["command-prompt", "-I", name(a), "-p", "Name:", done])
+        items += [f"Rename {name(a)}", str(a["number"]), prompt]
+    items += [""]
+    now = setting("theme")
+    for key, theme in zip("adceofvm", ("auto", *THEMES)):
+        items += [f"{'●' if theme == now else ' '} {theme}", key, again("theme", theme, client)]
+    items += ["", "Cancel", "q", ""]
+    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-T", " Names and theme ", "--", *items)
+
+
 # ── accounts ──────────────────────────────────────────────────────────────────────────
+
+def claude_swap(*args):
+    # with these two set it would act on another folder's login
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")}
+    return subprocess.run(["cswap", *args], capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
+
 
 def cswap(*args):
     """The JSON claude-swap answers, {"error": {"message": ...}} when it can't."""
-    # with these two set it would act on another folder's login
-    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR")}
     try:
-        r = subprocess.run(["cswap", *args, "--json"], capture_output=True, text=True, timeout=60, env=env,
-                           stdin=subprocess.DEVNULL)
-        return json.loads(r.stdout)
+        return json.loads(claude_swap(*args, "--json").stdout)
     except FileNotFoundError:
         return {"error": {"message": "install claude-swap: uv tool install claude-swap"}}
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -80,23 +190,30 @@ def percent(pct):
     if pct is None:
         return "?"
     colour = "red bold" if pct >= WARN else "yellow" if pct >= 60 else "green"
-    return f"#[fg={colour}]{pct:.0f}%%#[fg=default nobold]"  # %%: tmux reads a single one as a date
+    return f"#[fg={colour}]{pct:.0f}%%#[fg=terminal nobold]"  # %%: tmux reads a single one as a date
 
 
-def row(accounts, now, short):
-    """The accounts side by side. All but the active one are buttons: tmux calls them control|NUMBER."""
+def left(seconds):
+    minutes = int(seconds // 60)
+    days, hours = minutes // 1440, minutes // 60 % 24
+    return f"{days}d {hours}h" if days else f"{hours}h {minutes % 60}m" if hours else f"{minutes}m"
+
+
+def row(accounts, now, short, theme):
+    """The accounts side by side, each a button: tmux calls them control|NUMBER."""
+    label, active, on_active = theme[:3]
     cells = []
     for a in accounts:
         (five, five_reset), (week, week_reset) = limits(a, now)
         if short:
             text = f"{percent(five)} {percent(week)}"
         else:
-            at = lambda reset, form: time.strftime(f" ↻ {form}", time.localtime(reset)) if reset and reset > now else ""
-            text = f"5h {percent(five)}{at(five_reset, '%H:%M')} · week {percent(week)}{at(week_reset, '%a %H:%M')}"
-        if a.get("active"):
-            cells.append(f"#[bg=#{{E:@concierge_accent}} fg=colour255 bold] {name(a)} #[default] {text} ")
-        else:
-            cells.append(f"#[range=control|{a['number']}]#[bg=colour238 fg=colour252] {name(a)} #[default] {text} #[norange]")
+            tag = lambda text: f"#[fg=colour{label}]{text}#[fg=terminal]"
+            wait = lambda reset: f" {tag('↻')} {left(reset - now)}" if reset and reset > now else ""
+            text = f"{tag('5h')} {percent(five)}{wait(five_reset)} · {tag('week')} {percent(week)}{wait(week_reset)}"
+        style = f"bg=colour{active} fg=colour{on_active} bold" if a.get("active") else "bg=colour238 fg=colour252"
+        # default is the line's style here, terminal the terminal's own colour
+        cells.append(f"#[range=control|{a['number']}]#[{style}] {name(a)} #[default]#[fg=terminal] {text} #[default]#[norange]")
     return " ".join(cells)
 
 
@@ -112,14 +229,15 @@ def notice(accounts, now):
 
 
 def refresh():
-    data, now = cswap("list"), time.time()
+    data, now, theme = cswap("list"), time.time(), colours()
+    tmux("set", "-g", "pane-active-border-style", f"fg=colour{theme[3]}", ";", "set", "-g", "pane-border-style", f"fg=colour{theme[4]}")
     accounts = data.get("accounts")
     if accounts is None:
         text = f" concierge: {safe(data.get('error', {}).get('message', 'no accounts'))} "
         tmux("set", "-g", "@concierge_row", text, ";", "set", "-g", "@concierge_short", text)
         return
-    tmux("set", "-g", "@concierge_row", row(accounts, now, False), ";",
-         "set", "-g", "@concierge_short", row(accounts, now, True))
+    tmux("set", "-g", "@concierge_row", row(accounts, now, False, theme), ";",
+         "set", "-g", "@concierge_short", row(accounts, now, True, theme))
     due = notice(accounts, now)
     if due and option("@concierge_noticed", "") != due[0]:
         tmux("set", "-g", "@concierge_noticed", due[0])
@@ -215,6 +333,10 @@ def say(client, text, seconds=6):
     tmux("display-message", *(("-c", client) if client else ()), "-d", str(seconds * 1000), f" {text.replace('%', '%%')} ")
 
 
+def count(n):
+    return f"{n} long session{'' if n == 1 else 's'}"
+
+
 def switch(number, client="", long=()):
     done = cswap("switch", number)
     refresh()
@@ -230,11 +352,12 @@ def switch(number, client="", long=()):
 def click(number, client):
     accounts, now = cswap("list").get("accounts") or [], time.time()
     target = next((a for a in accounts if str(a["number"]) == number), None)
+    if target and target.get("active"):
+        return settings(accounts, client)
     active = next((a for a in accounts if a.get("active")), None)
     heavy = sessions()
     if not target or not heavy:
         return switch(number, client)
-    again = lambda verb: "run-shell -b " + shlex.quote(shlex.join([os.path.realpath(__file__), verb, number, client]))
     items = ["-The next message re-reads the whole chat", "", "", f"-on the limits of {name(target)}:", "", ""]
     reasons = [why_not(s) for s in heavy]
     for s, reason in zip(heavy, reasons):
@@ -243,15 +366,33 @@ def click(number, client):
     if active and peak(active, now) >= 100:
         items += ["-No quota left to save them: better a new session", "", ""]
     elif not all(reasons):
-        items += [f"Save with {safe(option('@concierge_save', '/compact'))}, then switch", "s", again("save")]
-    items += ["Switch now", "n", again("switch"), "Cancel", "q", ""]
+        items += [f"Save with {safe(setting('save'))}, then switch", "s", again("save", number, client)]
+    items += ["Switch now", "n", again("switch", number, client), "Cancel", "q", ""]
     tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-T", f" Switch to {name(target)} ", "--", *items)
+
+
+def type_in(command, panes):
+    """Type a command in {pid: pane} and wait: the names of those still working after 15 minutes."""
+    for pane in panes.values():
+        tmux("send-keys", "-t", pane, "-l", command)
+        time.sleep(0.5)  # typed in one go with the Enter it would be a paste
+        tmux("send-keys", "-t", pane, "Enter")
+    time.sleep(5)
+    until, quiet = time.time() + 15 * 60, 0
+    while quiet < 4:  # idle for 12 seconds: a command that starts a new chat is idle for a moment before it
+        time.sleep(3)
+        # done when it stops, or when it goes on as a new, short session
+        busy = [s["name"] for s in sessions() if s["pid"] in panes and not s["idle"]]
+        if busy and time.time() > until:
+            return busy
+        quiet = 0 if busy else quiet + 1
+    return []
 
 
 def save(number, client=""):
     """Type the save command in the long sessions, wait for them, then switch."""
-    command = option("@concierge_save", "/compact")
-    waiting, hidden = set(), []
+    command = setting("save")
+    panes, hidden = {}, []
     for s in sessions():
         if why_not(s):
             continue
@@ -260,24 +401,22 @@ def save(number, client=""):
             continue
         if not s["pane"]:
             hidden.append(pane)
-        tmux("send-keys", "-t", pane, "-l", command)
-        time.sleep(0.5)  # typed in one go with the Enter it would be a paste
-        tmux("send-keys", "-t", pane, "Enter")
-        waiting.add(s["pid"])
-    say(client, f"Saving {len(waiting)} long sessions with {safe(command)}, then the account changes")
-    time.sleep(5)
-    until, busy = time.time() + 15 * 60, waiting
-    while busy and time.time() < until:
-        time.sleep(3)
-        # done when it stops, or when it goes on as a new, short session
-        busy = [s["name"] for s in sessions() if s["pid"] in waiting and not s["idle"]]
+        panes[s["pid"]] = pane
+    say(client, f"Saving {count(len(panes))} with {safe(command)}, then the account changes")
+    busy = type_in(command, panes)
+    if not busy and command != "/compact":
+        # a command can save without shortening, or have nothing to go on with in a new chat
+        left = {s["pid"]: panes[s["pid"]] for s in sessions()
+                if s["pid"] in panes and s["idle"] and empty_prompt(screen(panes[s["pid"]]))}
+        if left:
+            say(client, f"Saved. Shortening {count(len(left))} with /compact, then the account changes")
+            busy = type_in("/compact", left)
     for pane in hidden:
         tmux("kill-pane", "-t", pane)  # only the view: the session goes on in the background
     if busy:
         say(client, f"Not switched: {', '.join(busy)} still working", 30)
     else:
-        # a command that saves without shortening, or that had nothing to go on with
-        switch(number, client, [s["name"] for s in sessions() if s["pid"] in waiting])
+        switch(number, client, [s["name"] for s in sessions() if s["pid"] in panes])
 
 
 # ── checks ────────────────────────────────────────────────────────────────────────────
@@ -289,8 +428,12 @@ def check():
            "usage": {"fiveHour": {"pct": 90.0, "resetsAt": iso(now + 3600)}, "sevenDay": {"pct": 10.0, "resetsAt": iso(now - 1)}}}
     two = {"number": 2, "email": "two@example.com", "alias": "x#(reboot)", "active": False, "usage": None}
     assert limits(one, now) == [(90.0, now + 3600), (None, now - 1)] and limits(two, now) == [(None, None)] * 2
-    shown = row([one, two], now, False)
-    assert "range=control|2" in shown and "range=control|1" not in shown and "#(" not in shown and "week ?" in shown
+    shown = row([one, two], now, False, THEMES["dusk"])
+    assert "range=control|2" in shown and "#(" not in shown and "week#[fg=terminal] ?" in shown and "1h 0m" in shown
+    assert [left(s) for s in (59, 3_599, 5_460, 86_399, 86_400, 424_800)] == ["0m", "59m", "1h 31m", "23h 59m", "1d 0h", "4d 22h"]
+    assert with_theme(DEFAULT_CONFIG, "ocean") == DEFAULT_CONFIG.replace("theme = auto", "theme = ocean")
+    assert with_theme("[concierge]\nsave = /x", "mono") == "[concierge]\ntheme = mono\nsave = /x"
+    assert with_theme("", "mono").endswith("[concierge]\ntheme = mono\n")
     assert notice([one, two], now)[1] == "one is at 90% of its limit: click x(reboot): it offers to save the long sessions first"
     assert notice([two], now) is None and notice([{**one, "usage": None}], now) is None
     assert notice([one, two], now)[0] == notice([{**one, "usage": {**one["usage"], "fiveHour": {
@@ -302,6 +445,7 @@ def check():
     assert context(['cut "usage"', json.dumps(turn), json.dumps({**turn, "isSidechain": True}), "{}"]) == 60_002
     assert empty_prompt("❯ sent before\n\x1b[39m❯\xa0\x1b[2mTry \"fix lint errors\"\x1b[22m") and empty_prompt("❯ ")
     assert not empty_prompt("❯ a draft") and not empty_prompt("$ ls") and not empty_prompt("❯\xa0\x1b[1mdraft")
+    assert count(1) == "1 long session" and count(2) == "2 long sessions"
     print("checks ok")
     data = cswap("list")
     for a in data.get("accounts", []):
@@ -314,6 +458,7 @@ def check():
 
 def main(argv):
     commands = {"watch": (watch, 0, 0), "click": (click, 2, 2), "switch": (switch, 1, 2), "save": (save, 1, 2),
+                "rename": (rename, 1, 2), "theme": (set_theme, 1, 2),
                 "--check": (check, 0, 0), "--version": (lambda: print(__version__), 0, 0)}
     run, least, most = commands.get(argv[0] if argv else "", (None, 0, 0))
     if not run or not least <= len(argv) - 1 <= most:

@@ -4,16 +4,17 @@ Your Claude Code accounts and their limits in a row at the top of tmux. A click 
 account, conversations included.
 
 ```
-── work  5h 27% ↻ 02:30 · week 10% ↻ Tue 23:00   home  5h 0% · week 2% ↻ Fri 01:00 ──────────
+── work  5h 27% ↻ 1h 31m · week 10% ↻ 4d 22h   home  5h 0% · week 2% ↻ 1d 0h ──────────
 ```
 
-- **Limits at a glance**: the 5-hour and the weekly window of each account, with the time they start again. Green, yellow
+- **Limits at a glance**: the 5-hour and the weekly window of each account, with the time left until they start again. Green, yellow
   from 60%, red from 85%. Where the row doesn't fit, only the percentages stay.
 - **One click to switch.** The open sessions follow in about 30 seconds, all together.
 - **Long sessions first.** After a switch the next message re-reads the whole chat, on the limits of the new account. When
   a session is over 150,000 tokens, the click opens a menu: save the long sessions and then switch, or switch now.
+- **Themes**, the same as [intercom](https://github.com/stosumarte/intercom)'s and [lobby](https://github.com/stosumarte/lobby)'s: if you use one of them, its colours come by themselves.
 - **A reminder at 85%**, while there is still quota to save them.
-- One Python file, standard library only, and a tmux config. It works beside [intercom](https://github.com/stosumarte/intercom).
+- One Python file, standard library only, and a tmux config. It works beside intercom.
 
 [claude-swap](https://github.com/realiti4/claude-swap) holds the logins and does the switch: concierge reads its list and
 runs it, and never sees a login.
@@ -36,25 +37,32 @@ source-file ~/src/concierge/tmux.conf
 with the real path of the clone. Then `tmux source-file ~/.tmux.conf`.
 
 The accounts go in claude-swap: `cswap add` saves the one you are signed in to, `cswap login` adds another.
-`cswap alias 1 work` gives it a short name for the row.
+A click on the active account gives them short names for the row.
 
 Claude Code asks what to do when an open session finds another account. To let the sessions follow by themselves:
 `cswap config set claude.disableAccountDialog true`.
 
 ## Settings
 
-In `~/.tmux.conf`:
+Click the active account to rename the accounts and choose the theme. The names are claude-swap's aliases, so they work in
+`cswap` too: letters, digits, `.`, `-` and `_`; an empty name goes back to the email's.
 
-| Option | Default | |
-|---|---|---|
-| `@concierge_save` | `/compact` | what "save, then switch" types in a long session |
-| `@concierge_accent` | intercom's accent, or `colour61` | the colour of the active account |
+The rest is in `~/.config/concierge/config.ini`:
+
+```ini
+[concierge]
+# auto (intercom's colours, or lobby's, otherwise dusk), dusk, claude, ember, ocean, forest, violet, mono
+theme = auto
+# what "save, then switch" types in a long session
+save = /compact
+```
 
 The save command is typed only in sessions that are waiting for you with nothing at the prompt. Those in the background are
 opened in a hidden window for that time. The account changes when they have finished, or not at all if one is still working
-after 15 minutes. If a session is saved but still long, concierge tells you: go on in a new chat there.
+after 15 minutes. If your save command leaves a session long, concierge types `/compact` there too. If it is long even then,
+concierge tells you: go on in a new chat there.
 
-The row is tmux's pane border, so the config sets `pane-border-status` and `pane-border-format`.
+The row is tmux's pane border, so concierge sets `pane-border-status`, `pane-border-format` and the colours of the borders.
 
 ## Good to know
 
