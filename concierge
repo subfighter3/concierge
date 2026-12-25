@@ -7,6 +7,7 @@ tmux.conf calls it:
     concierge watch                   keep the row up to date, once a minute
     concierge click NUMBER CLIENT     a click on an account: switch to it, or first ask about the long sessions;
                                       on the active one, the menu with the names and the themes
+    concierge settings CLIENT         that menu, inside a tmux popup
 By hand:
     concierge switch NUMBER           switch without asking
     concierge theme NAME              auto, or one of the themes below
@@ -14,7 +15,7 @@ By hand:
 claude-swap (`cswap`) holds the logins and does the switch: concierge only reads its list and runs it.
 Python 3 standard library only (tested on 3.9).
 """
-import configparser, datetime, json, os, re, shlex, subprocess, sys, time
+import configparser, datetime, json, os, re, shlex, subprocess, sys, termios, time, tty
 from pathlib import Path
 
 __version__ = "0.1.0"  # bump it and push to main: CI checks the script and publishes the release
@@ -80,9 +81,8 @@ def setting(key):
     return ini(CONFIG, "concierge", DEFAULT_CONFIG)[key].strip()
 
 
-def colours():
-    """The chosen theme; with auto, intercom's colours, then lobby's, then dusk."""
-    chosen = setting("theme")
+def colours(chosen):
+    """The colours of a theme; with auto, intercom's, then lobby's, then dusk's."""
     if chosen in THEMES:
         return THEMES[chosen]
     names = [f"@ic_{key}" for key in ("accent", "line", "tab", "tab_texture")]
@@ -116,10 +116,13 @@ def set_theme(chosen, client=""):
     refresh()
 
 
-def rename(number, client=""):
-    """Give an account the name typed in the menu's prompt; an empty one goes back to the email's."""
-    new = re.sub(r"\s+", "-", option("@concierge_name", "").strip())
-    tmux("set", "-gu", "@concierge_name")
+def plain(theme):
+    """The colours as numbers, also where they are tmux options."""
+    return tmux("display-message", "-p", " ".join(map(str, theme))).split()
+
+
+def rename(number, new, client=""):
+    """Give an account a name; an empty one goes back to the email's."""
     try:
         r = claude_swap("alias", number, new or "--unset")
         if r.returncode:
@@ -134,26 +137,114 @@ def again(*args):
     return "run-shell -b " + shlex.quote(shlex.join([os.path.realpath(__file__), *args]))
 
 
-def menu(client, title, items):
-    """A menu in the middle of the screen, in the colours of the theme."""
-    label, active, on_active, line = (tmux("display-message", "-p", str(c)) for c in colours()[:4])
-    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-S", f"fg=colour{line}",
-         "-H", f"bg=colour{active},fg=colour{on_active},bold", "-T", f"#[fg=colour{label} bold] {title} ", "--", *items)
+# ── the menu with the names and the themes ────────────────────────────────────────────
+# A popup of ours: tmux's own menus can't show a theme while the cursor is on it.
+
+WIDTH = 34
+KEYS = re.compile(r"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b[\[O][\d;]*[A-Za-z~]|.", re.S)  # a mouse event, a special key, a character
 
 
-def settings(accounts, client):
-    items = []
-    for a in accounts:
-        # through an option: typed text must not reach a shell. %%% is that text, escaped for tmux
-        done = f'set -g @concierge_name "%%%" ; {again("rename", str(a["number"]), client)}'
-        prompt = shlex.join(["command-prompt", "-I", name(a), "-p", "Name:", done])
-        items += [f"Rename {name(a)}", str(a["number"]), prompt]
-    items += [""]
-    now = setting("theme")
-    for key, theme in zip("adceofvm", ("auto", *THEMES)):
-        items += [f"{'●' if theme == now else ' '} {theme}", key, again("theme", theme, client)]
-    items += ["", "Cancel", "q", ""]
-    menu(client, "Names and theme", items)
+def entries(accounts, now):
+    """The rows (text, key, account or theme or None), None for a line between them."""
+    themes = [(f"{'●' if theme == now else ' '} {theme}", key, theme) for key, theme in zip("adceofvm", ("auto", *THEMES))]
+    return [(f"Rename {name(a)[:18]}", str(a["number"]), a) for a in accounts] + [None, *themes, None, ("Cancel", "q", None)]
+
+
+def picture(rows, cur, top, height, look, typed):
+    """The menu as text for the terminal. typed: the name being written, None when there is none."""
+    label, active, on_active, line = look[:4]
+    edge, inner = f"\x1b[0;38;5;{line}m", WIDTH - 2
+    title = " Names and theme "
+    out = [f"{edge}╭─\x1b[1;38;5;{label}m{title}{edge}{'─' * (inner - 1 - len(title))}╮"]
+    for i in range(top, top + height - 2):
+        if i >= len(rows) or not rows[i]:
+            out.append(f"{edge}├{'─' * inner}┤")
+        elif i == cur and typed is not None:
+            out.append(f"{edge}│\x1b[1;38;5;{label}m Name: \x1b[0m{typed[8 - inner:]:<{inner - 7}}{edge}│")
+        else:
+            style = f"\x1b[0;1;48;5;{active};38;5;{on_active}m" if i == cur else "\x1b[0m"
+            key = "" if i == cur else f"\x1b[38;5;{label}m"
+            out.append(f"{edge}│{style} {rows[i][0]:<{inner - 4}} {key}{rows[i][1]} {edge}│")
+    out.append(f"{edge}╰{'─' * inner}╯")
+    text = "".join(f"\x1b[{y};1H{row}" for y, row in enumerate(out, 1))
+    if typed is None:
+        return f"\x1b[?25l{text}"
+    return f"{text}\x1b[0m\x1b[{cur - top + 2};{9 + min(len(typed), inner - 8)}H\x1b[?25h"
+
+
+def open_settings(accounts, client):
+    # tmux opens no popup taller than the screen: there the menu scrolls
+    screen = int(tmux("display-message", "-c", client, "-p", "#{client_height}") or 24)
+    height = min(len(entries(accounts, "")) + 2, screen)
+    tmux("display-popup", "-c", client, "-E", "-B", "-s", "bg=terminal,fg=terminal", "-w", str(WIDTH), "-h", str(height),
+         shlex.join([os.path.realpath(__file__), "settings", client]))
+
+
+def settings(client):
+    """The menu: the row and the menu itself wear the theme under the cursor; it is saved only when chosen."""
+    data, saved = cswap("list"), setting("theme")
+    rows = entries(data.get("accounts") or [], saved)
+    stops = [i for i, row in enumerate(rows) if row]
+    cur, top, typed, worn, pressed = stops[0], 0, None, None, False
+    tty.setraw(sys.stdin.fileno())
+    sys.stdout.write("\x1b[?1003h\x1b[?1006h")  # the mouse, also while it only moves
+    while True:
+        height = min(os.get_terminal_size().lines, len(rows) + 2)
+        top = min(max(top, cur - height + 3), cur)
+        theme = rows[cur][2] if isinstance(rows[cur][2], str) else saved
+        fresh, worn = theme != worn, theme
+        if fresh:
+            look = plain(colours(theme))
+        sys.stdout.write(picture(rows, cur, top, height, look, typed))
+        sys.stdout.flush()
+        if fresh:  # shortcut: `watch` puts the saved theme back in the row once a minute, tell it if that ever annoys
+            paint(data, colours(theme))
+        pressed_keys = os.read(sys.stdin.fileno(), 4096).decode("utf-8", "ignore")
+        if not pressed_keys:
+            return
+        for m in KEYS.finditer(pressed_keys):
+            key, chosen = m[0], None
+            if typed is not None:
+                if key == "\r":
+                    return rename(str(rows[cur][2]["number"]), typed, client)
+                if key in ("\x1b", "\x03"):
+                    typed = None
+                elif key in ("\x7f", "\b"):
+                    typed = typed[:-1]
+                elif key == "\x15":
+                    typed = ""
+                elif re.fullmatch(r"[A-Za-z0-9._ -]", key):  # what claude-swap takes; a space becomes a hyphen
+                    typed += key.replace(" ", "-")
+                continue
+            if m[1]:
+                button, i = int(m[1]), top + int(m[3]) - 2
+                inside = top <= i < top + height - 2 and i in stops
+                if button & 64:
+                    key = "\x1b[B" if button & 1 else "\x1b[A"
+                elif inside:
+                    cur = i
+                    if button == 0 and m[4] == "m" and pressed:
+                        chosen = rows[i]
+                if button == 0:
+                    pressed = inside and m[4] == "M"
+            if key in ("\x1b[A", "\x1bOA", "k"):
+                cur = stops[stops.index(cur) - 1]
+            elif key in ("\x1b[B", "\x1bOB", "j"):
+                cur = stops[(stops.index(cur) + 1) % len(stops)]
+            elif key == "\r":
+                chosen = rows[cur]
+            elif key in ("\x1b", "\x03"):
+                chosen = rows[-1]
+            elif not chosen:
+                chosen = next((row for row in rows if row and row[1] == key), None)
+            if not chosen:
+                continue
+            cur = rows.index(chosen)
+            if isinstance(chosen[2], str):
+                return set_theme(chosen[2])
+            if not chosen[2]:
+                return paint(data, colours(saved))
+            typed = name(chosen[2])
 
 
 # ── accounts ──────────────────────────────────────────────────────────────────────────
@@ -240,8 +331,8 @@ def notice(accounts, now):
     return f"{active['number']}-{round((reset or 0) / 600)}", f"{name(active)} is at {pct:.0f}% of its limit: {advice}"
 
 
-def refresh():
-    data, now, theme = cswap("list"), time.time(), colours()
+def paint(data, theme):
+    now = time.time()
     tmux("set", "-g", "pane-active-border-style", f"fg=colour{theme[3]}", ";", "set", "-g", "pane-border-style", f"fg=colour{theme[4]}")
     accounts = data.get("accounts")
     if accounts is None:
@@ -250,7 +341,12 @@ def refresh():
         return
     tmux("set", "-g", "@concierge_row", row(accounts, now, False, theme), ";",
          "set", "-g", "@concierge_short", row(accounts, now, True, theme))
-    due = notice(accounts, now)
+
+
+def refresh():
+    data = cswap("list")
+    paint(data, colours(setting("theme")))
+    due = notice(data.get("accounts") or [], time.time())
     if due and option("@concierge_noticed", "") != due[0]:
         tmux("set", "-g", "@concierge_noticed", due[0])
         for client in tmux("list-clients", "-F", "#{client_name}").splitlines():
@@ -365,7 +461,7 @@ def click(number, client):
     accounts, now = cswap("list").get("accounts") or [], time.time()
     target = next((a for a in accounts if str(a["number"]) == number), None)
     if target and target.get("active"):
-        return settings(accounts, client)
+        return open_settings(accounts, client)
     active = next((a for a in accounts if a.get("active")), None)
     heavy = sessions()
     if not target or not heavy:
@@ -382,7 +478,10 @@ def click(number, client):
         if setting("save") != "/compact":
             items += ["Save, shorten with /compact, then switch", "c", again("shorten", number, client)]
     items += ["Switch now", "n", again("switch", number, client), "Cancel", "q", ""]
-    menu(client, f"Switch to {name(target)}", items)
+    label, active, on_active, line = plain(colours(setting("theme")))[:4]
+    tmux("display-menu", "-c", client, "-x", "C", "-y", "C", "-S", f"fg=colour{line}",
+         "-H", f"bg=colour{active},fg=colour{on_active},bold", "-T", f"#[fg=colour{label} bold] Switch to {name(target)} ",
+         "--", *items)
 
 
 def type_in(command, panes):
@@ -450,6 +549,11 @@ def check():
     assert with_theme(DEFAULT_CONFIG, "ocean") == DEFAULT_CONFIG.replace("theme = auto", "theme = ocean")
     assert with_theme("[concierge]\nsave = /x", "mono") == "[concierge]\ntheme = mono\nsave = /x"
     assert with_theme("", "mono").endswith("[concierge]\ntheme = mono\n")
+    menu = entries([one, two], "ocean")
+    widths = lambda **kw: {len(re.sub(r"\x1b\[[\d;?]*[A-Za-z]", "", line)) for line in re.split(r"\x1b\[\d+;1H", picture(
+        menu, 1, 0, len(menu) + 2, THEMES["dusk"], kw.get("typed")))[1:]}
+    assert widths() == widths(typed="") == widths(typed="x" * 50) == {WIDTH}
+    assert [m[0] for m in KEYS.finditer("a\x1b[A\x1b[<35;4;12M\x1b[3~\x1b")] == ["a", "\x1b[A", "\x1b[<35;4;12M", "\x1b[3~", "\x1b"]
     assert notice([one, two], now)[1] == "one is at 90% of its limit: click x(reboot): it offers to save the long sessions first"
     assert notice([two], now) is None and notice([{**one, "usage": None}], now) is None
     assert notice([one, two], now)[0] == notice([{**one, "usage": {**one["usage"], "fiveHour": {
@@ -475,7 +579,7 @@ def check():
 def main(argv):
     commands = {"watch": (watch, 0, 0), "click": (click, 2, 2), "switch": (switch, 1, 2), "save": (save, 1, 2),
                 "shorten": (lambda number, client="": save(number, client, True), 1, 2),
-                "rename": (rename, 1, 2), "theme": (set_theme, 1, 2),
+                "settings": (settings, 1, 1), "theme": (set_theme, 1, 2),
                 "--check": (check, 0, 0), "--version": (lambda: print(__version__), 0, 0)}
     run, least, most = commands.get(argv[0] if argv else "", (None, 0, 0))
     if not run or not least <= len(argv) - 1 <= most:

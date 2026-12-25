@@ -46,7 +46,8 @@ Claude Code asks what to do when an open session finds another account. To let t
 
 ## Settings
 
-Click the active account to rename the accounts and choose the theme. The names are claude-swap's aliases, so they work in
+Click the active account to rename the accounts and choose the theme: the row and the menu wear each theme as you move over
+it, and Esc puts yours back. The names are claude-swap's aliases, so they work in
 `cswap` too: letters, digits, `.`, `-` and `_`; an empty name goes back to the email's.
 
 The rest is in `~/.config/concierge/config.ini`:
